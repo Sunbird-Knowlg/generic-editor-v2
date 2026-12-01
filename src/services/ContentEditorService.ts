@@ -1,4 +1,6 @@
 /** ContentEditorService — backend abstraction for the editor; calls go to relative `/action/...` (proxied to knowledge-mw/Kong) by default, overridable via EditorConfig. */
+import type { CompetencyCategoryWire } from '../competencyLeaves';
+import type { FrameworkOption } from '../taxonomy';
 import type { ContentData, EditorContext, EditorConfig, FrameworkCategory, FormField, AssetItem, EnrichmentObject } from '../types';
 
 /** Keep in sync with useEditor.ts's DYNAMIC_ASSESS_CATEGORY (not imported: the modules don't otherwise depend on each other). */
@@ -27,6 +29,12 @@ const DEFAULT_ENDPOINTS = {
   reviewCommentRead: 'review/comment/v1/read/comment',
   /* Only the gateway (served under portalSlug, not /action) exposes the enrichment object list. */
   enrichmentList: 'object/enrichment/v4/list',
+  /* Skill (competency) framework read; like the enrichment list, only the gateway serves it. */
+  competencyFrameworkRead: 'competency-framework/v3/read',
+  /* Channel read (its framework list); knowledge-mw has no /action route for it, so it goes through the gateway too. */
+  channelRead: 'channel/v1/read',
+  /* Object category definition; its frameworkMetadata.orgFWType names the framework types a category may use. */
+  categoryDefinitionRead: 'object/category/definition/v1/read',
   /* Dynamic Assess — triggers the knowlg-publish job's pool-based question selection. */
   refreshBody: 'content/v3/refresh/body',
 } as const;
@@ -38,6 +46,8 @@ const READ_FIELDS = [
   'status', 'artifactUrl', 'streamingUrl', 'downloadUrl', 'appIcon', 'posterImage',
   'framework', 'board', 'medium', 'gradeLevel', 'subject', 'keywords', 'collaborators',
   'createdBy', 'creator', 'versionKey', 'pkgVersion', 'enrichmentTypes', 'rejectReasons', 'rejectComment', 'channel',
+  /* Skill tagging: the skill framework's id; its skills sit in that framework's own field, which callers add via extraFields. */
+  'competencyFramework',
   /* Dynamic Assess fields (absent on other content); the knowlg-publish job sets totalQuestions and lastUpdatedOn, knowlg-service sets minCriteria and multiplier at create. The selected skills' field depends on the framework, so callers add it via extraFields. */
   'difficultyTarget', 'totalQuestions', 'lastUpdatedOn', 'minCriteria', 'multiplier',
 ].join(',');
@@ -449,17 +459,78 @@ export class ContentEditorService {
     return Object.fromEntries(skills.map((skill, i) => [skill, Number(results[i]?.count ?? 0) || 0]));
   }
 
-  /** Live system-default frameworks for the Framework picker, channel-scoped via X-Channel-Id, same as question-set editor-v2's searchFrameworks. */
-  async searchFrameworks(channel?: string): Promise<Array<{ identifier: string; name: string }>> {
+  /** `{identifier, name, type?}` per search or channel row; rows without an identifier are dropped. */
+  private static toFrameworkOptions(rows: Array<Record<string, unknown>> | undefined): FrameworkOption[] {
+    return (rows ?? [])
+      .map((f) => ({
+        identifier: String(f.identifier ?? ''),
+        name: String(f.name ?? f.identifier ?? ''),
+        ...(f.type ? { type: String(f.type) } : {}),
+      }))
+      .filter((f) => f.identifier);
+  }
+
+  /** GET {portalSlug}/{endpoint}/{id}: reads served only by the gateway, not /action. */
+  private async gatewayGet<E>(endpoint: string, id: string): Promise<E> {
+    const url = `${this.baseUrl}${this.portalSlug}/${endpoint}/${encodeURIComponent(id)}`;
+    const resp = await this.fetchImpl(url, { method: 'GET', headers: this.headers, credentials: 'same-origin' });
+    return this.readEnvelope<E>(resp, url);
+  }
+
+  /**
+   * Live system-default frameworks for the Framework picker, channel-scoped via X-Channel-Id, same as question-set
+   * editor-v2's searchFrameworks. With `types`, only frameworks of those types (an empty list finds none).
+   */
+  async searchFrameworks(channel?: string, types?: string[]): Promise<FrameworkOption[]> {
+    if (types && !types.length) return [];
+    const filters = { objectType: 'Framework', status: ['Live'], systemDefault: 'Yes', ...(types ? { type: types } : {}) };
     const result = await this.request<{ Framework?: Array<Record<string, unknown>> }>(
       'POST',
       this.ep.compositeSearch,
-      { request: { filters: { objectType: 'Framework', status: ['Live'], systemDefault: 'Yes' } } },
+      { request: { filters, ...(types ? { fields: ['identifier', 'name', 'type'] } : {}) } },
       channel ? { headers: { 'X-Channel-Id': channel } } : undefined,
     );
-    return (result?.Framework ?? [])
-      .map((f) => ({ identifier: String(f.identifier ?? ''), name: String(f.name ?? f.identifier ?? '') }))
-      .filter((f) => f.identifier);
+    return ContentEditorService.toFrameworkOptions(result?.Framework);
+  }
+
+  /** The channel's own frameworks (channel/v1/read), the same list the course editor's "Course Type" offers. */
+  async readChannelFrameworks(channel: string): Promise<FrameworkOption[]> {
+    const data = await this.gatewayGet<{ result?: { channel?: { frameworks?: Array<Record<string, unknown>> } } }>(this.ep.channelRead, channel);
+    return ContentEditorService.toFrameworkOptions(data.result?.channel?.frameworks);
+  }
+
+  /**
+   * The framework types (`frameworkMetadata.orgFWType`, e.g. K-12, TPD) an object category may use, from its category
+   * definition. Empty when the category declares none or its definition can't be read.
+   */
+  async readOrgFrameworkTypes(categoryName: string, objectType: string, channel?: string): Promise<string[]> {
+    type DefResp = { objectCategoryDefinition?: { objectMetadata?: { config?: { frameworkMetadata?: { orgFWType?: unknown } } } } };
+    const result = await this.request<DefResp>(
+      'POST',
+      `${this.ep.categoryDefinitionRead}?fields=objectMetadata`,
+      { request: { objectCategoryDefinition: { objectType, name: categoryName, ...(channel ? { channel } : {}) } } },
+    );
+    const types = result?.objectCategoryDefinition?.objectMetadata?.config?.frameworkMetadata?.orgFWType;
+    return Array.isArray(types) ? types.map(String).filter(Boolean) : [];
+  }
+
+  /** Live skill (competency) frameworks of the channel, for "Skill framework"; they never appear in the curriculum Framework list. */
+  async searchCompetencyFrameworks(channel?: string): Promise<FrameworkOption[]> {
+    const result = await this.request<{ CompetencyFramework?: Array<Record<string, unknown>> }>(
+      'POST',
+      this.ep.compositeSearch,
+      // Filter by channel, as the course editor does: the X-Channel-Id header alone doesn't narrow the search, so
+      // another channel's skill frameworks would be offered too.
+      { request: { filters: { objectType: ['CompetencyFramework'], status: ['Live'], ...(channel ? { channel: [channel] } : {}) }, fields: ['identifier', 'name'], limit: 100, sort_by: { name: 'asc' } } },
+      channel ? { headers: { 'X-Channel-Id': channel } } : undefined,
+    );
+    return ContentEditorService.toFrameworkOptions(result?.CompetencyFramework);
+  }
+
+  /** GET {portalSlug}/competency-framework/v3/read/{id} — a skill framework's categories and terms. */
+  async readCompetencyFramework(frameworkId: string): Promise<CompetencyCategoryWire[]> {
+    const data = await this.gatewayGet<{ result?: { framework?: { categories?: CompetencyCategoryWire[] } } }>(this.ep.competencyFrameworkRead, frameworkId);
+    return data.result?.framework?.categories ?? [];
   }
 
   /** Creates an image Asset record then uploads the file to it (asset/v1/create → asset/v1/upload/{id}), returning the artifact URL. */

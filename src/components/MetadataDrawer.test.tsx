@@ -71,7 +71,118 @@ describe('<MetadataDrawer />', () => {
     render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service, isDynamicAssess: false, content: { ...mockContent, primaryCategory: 'Learning Resource' } })} />);
     expect(await screen.findByText('Skill')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Select Skill/ })).toBeNull();
-    expect(screen.queryByText('Framework')).toBeNull();
+    // Every content has a taxonomy framework picker; it is not the Dynamic Assess skill picker.
+    expect(screen.getByLabelText('Framework')).toBeInTheDocument();
+  });
+
+  describe('taxonomy framework picker (any content)', () => {
+    const usf = [
+      { code: 'industry', name: 'Industry', index: 1, terms: [{ code: 'it', name: 'IT' }] },
+      { code: 'domain', name: 'Domain', index: 2, terms: [{ code: 'sd', name: 'Software' }] },
+    ];
+    const ncf = [
+      { code: 'subject', name: 'Subject', index: 2, terms: [{ code: 'm', name: 'Maths' }] },
+      { code: 'board', name: 'Board', index: 1, terms: [{ code: 'cbse', name: 'CBSE' }] },
+    ];
+    const content = { ...mockContent, primaryCategory: 'Explanation Content', framework: 'USF', industry: 'IT', domain: ['Software'] };
+    const service = (over: Record<string, unknown> = {}) => mockService({
+      // One form shared by every framework, which only knows USF's categories.
+      readFormFields: vi.fn().mockResolvedValue([
+        { code: 'name', inputType: 'text', label: 'Title', required: true, visible: true, editable: true },
+        { code: 'industry', inputType: 'select', label: 'Industry', visible: true, editable: true },
+        { code: 'domain', inputType: 'multiSelect', label: 'Domain', visible: true, editable: true },
+      ]),
+      readFramework: vi.fn(async (fw: string) => (fw === 'NCF' ? ncf : usf)),
+      readChannelFrameworks: vi.fn().mockResolvedValue([{ identifier: 'NCF', name: 'CBSE' }, { identifier: 'USF', name: 'USF' }]),
+      ...over,
+    });
+
+    it('offers the channel\'s frameworks, starting on the content\'s own (positive)', async () => {
+      const svc = service();
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: svc, content })} />);
+      const picker = await screen.findByLabelText('Framework') as HTMLSelectElement;
+      await waitFor(() => expect(picker.value).toBe('USF'));
+      expect(await screen.findByRole('option', { name: 'CBSE' })).toBeInTheDocument();
+      expect(svc.readChannelFrameworks).toHaveBeenCalledWith('ch1');
+      expect(svc.searchFrameworks).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the system-default frameworks when the channel lists none (negative)', async () => {
+      const svc = service({
+        readChannelFrameworks: vi.fn().mockResolvedValue([]),
+        searchFrameworks: vi.fn().mockResolvedValue([{ identifier: 'NCF', name: 'CBSE' }]),
+      });
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: svc, content })} />);
+      expect(await screen.findByRole('option', { name: 'CBSE' })).toBeInTheDocument();
+      expect(svc.searchFrameworks).toHaveBeenCalled();
+    });
+
+    it('offers what a course\'s Course Type does: the allowed types\' frameworks, not the channel\'s competency ones (positive)', async () => {
+      const svc = service({
+        readChannelFrameworks: vi.fn().mockResolvedValue([
+          { identifier: 'NCF', name: 'CBSE' }, { identifier: 'USF', name: 'USF' }, { identifier: 'fw_health_competency7', name: 'Health Competency Framework 7' },
+        ]),
+        // The content category declares no types, so Course's stand in.
+        readOrgFrameworkTypes: vi.fn(async (name: string) => (name === 'Course' ? ['K-12', 'TPD'] : [])),
+        searchFrameworks: vi.fn().mockResolvedValue([
+          { identifier: 'NCF', name: 'CBSE', type: 'K-12' }, { identifier: 'USF', name: 'USF', type: 'K-12' }, { identifier: 'TPD', name: 'TPD', type: 'TPD' },
+        ]),
+      });
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: svc, content: { ...content, primaryCategory: 'Explanation Content' } })} />);
+      expect(await screen.findByRole('option', { name: 'TPD' })).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'CBSE' })).toBeInTheDocument();
+      expect(screen.queryByRole('option', { name: 'Health Competency Framework 7' })).not.toBeInTheDocument();
+      expect(svc.readOrgFrameworkTypes).toHaveBeenCalledWith('Explanation Content', 'Content', 'ch1');
+      expect(svc.readOrgFrameworkTypes).toHaveBeenCalledWith('Course', 'Collection', 'ch1');
+      expect(svc.searchFrameworks).toHaveBeenCalledWith('ch1', ['K-12', 'TPD']);
+    });
+
+    it('uses the content category\'s own allowed types when it declares them (positive)', async () => {
+      const svc = service({
+        readOrgFrameworkTypes: vi.fn(async (name: string) => (name === 'Explanation Content' ? ['K-12'] : ['TPD'])),
+        searchFrameworks: vi.fn().mockResolvedValue([{ identifier: 'NCF', name: 'CBSE', type: 'K-12' }]),
+      });
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: svc, content: { ...content, primaryCategory: 'Explanation Content' } })} />);
+      expect(await screen.findByRole('option', { name: 'CBSE' })).toBeInTheDocument();
+      expect(svc.readOrgFrameworkTypes).not.toHaveBeenCalledWith('Course', 'Collection', 'ch1');
+      expect(svc.searchFrameworks).toHaveBeenCalledWith('ch1', ['K-12']);
+    });
+
+    it('swaps in the new framework\'s categories, even though the form only knows the old ones (positive)', async () => {
+      const svc = service();
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: svc, content })} />);
+      const picker = await screen.findByLabelText('Framework') as HTMLSelectElement;
+      expect(await screen.findByText('Industry')).toBeInTheDocument();
+      fireEvent.change(picker, { target: { value: 'NCF' } });
+      expect(await screen.findByText('Board')).toBeInTheDocument();
+      expect(screen.getByText('Subject')).toBeInTheDocument();
+      expect(screen.queryByText('Industry')).not.toBeInTheDocument();
+      expect(screen.queryByText('Domain')).not.toBeInTheDocument();
+      await waitFor(() => expect(svc.readFormFields).toHaveBeenCalledWith('Explanation Content', 'save', expect.objectContaining({ framework: 'NCF' })));
+    });
+
+    it('saves the new framework and empties the old one\'s categories (positive)', async () => {
+      const saveMetadata = vi.fn();
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: service(), saveMetadata, content })} />);
+      const picker = await screen.findByLabelText('Framework') as HTMLSelectElement;
+      expect(await screen.findByText('Industry')).toBeInTheDocument();
+      fireEvent.change(picker, { target: { value: 'NCF' } });
+      expect(await screen.findByText('Board')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Save changes/ }));
+      await waitFor(() => expect(saveMetadata).toHaveBeenCalled());
+      expect(saveMetadata.mock.calls[0][0]).toEqual(expect.objectContaining({ framework: 'NCF', industry: null, domain: [] }));
+    });
+
+    it('leaves framework and categories out of the save when the framework is unchanged (negative)', async () => {
+      const saveMetadata = vi.fn();
+      render(<MetadataDrawer ed={makeEd({ drawer: 'metadata', service: service(), saveMetadata, content })} />);
+      expect(await screen.findByText('Industry')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Save changes/ }));
+      await waitFor(() => expect(saveMetadata).toHaveBeenCalled());
+      const out = saveMetadata.mock.calls[0][0];
+      expect(out).not.toHaveProperty('framework');
+      expect(out).toEqual(expect.objectContaining({ industry: 'IT', domain: ['Software'] }));
+    });
   });
 
   describe('difficultyTarget (Dynamic Assess)', () => {

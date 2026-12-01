@@ -1,9 +1,12 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import Drawer from './Drawer';
+import MultiSelect from './MultiSelect';
+import SkillTagFields from './SkillTagFields';
+import { SKILL_FRAMEWORK_FIELD, asCodes, skillFieldsOf, useSkillFramework } from '../skillTagging';
 import type { EditorController } from '../useEditor';
 import type { FormField, FrameworkCategory } from '../types';
 import { t, tf } from '../i18n/i18n';
-import { cascadedOptions, deepestCategoryCode } from '../taxonomy';
+import { KNOWN_CATEGORY_CODES, adaptFieldsToFramework, cascadedOptions, deepestCategoryCode, missingFrameworkTypes, taxonomyFrameworkOptions } from '../taxonomy';
 import { PencilIcon, ChevronDown, ImageIcon, CheckIcon } from '../icons';
 import { type DifficultyTarget, toDifficultyTarget, serializeDifficultyTarget } from '../difficultyTarget';
 import { dynamicAssessSettings, needsGeneration } from '../dynamicAssessDraw';
@@ -14,6 +17,11 @@ import { planPool } from '../poolPlan';
  * is an array if the form marks it multiselect (or dataType 'list'), so any custom
  * taxonomy category the framework returns is handled dynamically.
  */
+/** A stored value as a multiselect's selection: a list of strings, empty when unset. */
+function toMultiValue(v: unknown): string[] {
+  return Array.isArray(v) ? v.map(String) : v != null && v !== '' ? [String(v)] : [];
+}
+
 function isMultiField(f: FormField, dynamicAssess = false): boolean {
   if (dynamicAssess && isSkillField(f)) return true;
   const it = (f.inputType ?? '').toLowerCase();
@@ -164,60 +172,14 @@ const Select: React.FC<{
   </div>
 );
 
-/** Checkbox popover for multi-value taxonomy fields (medium, class, subject). */
-const MultiSelect: React.FC<{
-  label: string; placeholder: string; values: string[]; required?: boolean; disabled?: boolean;
-  options: { code: string; name: string }[]; onChange: (v: string[]) => void;
-}> = ({ label, placeholder, values, required, disabled, options, onChange }) => {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [open]);
-  const toggle = (name: string) =>
-    onChange(values.includes(name) ? values.filter((v) => v !== name) : [...values, name]);
-  const summary = values.length ? values.join(', ') : placeholder;
-  return (
-    <div>
-      <label className="ce-label-sm">{label}{required && <span className="ce-required-star">*</span>}</label>
-      <div className="ce-multi" ref={ref}>
-        <button
-          type="button"
-          className="ce-multi-control"
-          disabled={disabled}
-          onClick={() => setOpen((o) => !o)}
-        >
-          <span className={`ce-multi-summary${values.length ? '' : ' is-placeholder'}`}>{summary}</span>
-          <span className="ce-select-chevron"><ChevronDown size={12} /></span>
-        </button>
-        {open && (
-          <div className="ce-multi-panel">
-            {options.length === 0 ? (
-              <div className="ce-multi-empty">{placeholder}</div>
-            ) : (
-              options.map((o) => (
-                <label key={o.code} className="ce-multi-opt">
-                  <input type="checkbox" checked={values.includes(o.name)} onChange={() => toggle(o.name)} />
-                  <span>{o.name}</span>
-                </label>
-              ))
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
 const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
   const {
     lang, content, drawer, setDrawer, saveMetadata, saveMetadataAndSubmit, service, framework, busy, busyAction,
     showToast, reviewErrors, setReviewErrors, reviewSubmitMode, setReviewSubmitMode,
   } = ed;
   const saving = busyAction === 'save-metadata' || busyAction === 'save-submit';
+  /** The framework pickers follow the editor: locked outside edit mode and while a save is in flight. */
+  const pickersLocked = ed.mode !== 'edit' || saving;
   const open = drawer === 'metadata';
 
   /* Single-value fields (name, description, board). */
@@ -235,61 +197,137 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
   const seededRef = useRef<string | null>(null);
   /** Separate seed guard for difficultyTarget: it only appears once the async form loads, after seededRef has already fired. */
   const diffSeededRef = useRef<string | null>(null);
-  /* Dynamic Assess: author-chosen framework; skill options come from its deepest category. */
+  /* The content's taxonomy framework, picked by the author (Dynamic Assess also takes its skill options from its deepest category). */
   const [selectedFw, setSelectedFw] = useState('');
+  /** Category codes of frameworks switched away from this session (code -> was multiselect); saved empty so their terms don't linger. */
+  const [staleCategories, setStaleCategories] = useState<Record<string, boolean>>({});
+  /** Every category code seen this session, so a form field for any of them is known to be a taxonomy field. */
+  const seenCategoryCodes = useRef<Set<string>>(new Set(KNOWN_CATEGORY_CODES));
+  /** Field codes already seeded from the content this session; fields a framework adds later are seeded once, then left to the author. */
+  const seededCodes = useRef<Set<string>>(new Set());
+  /** Single-select fields whose stored value is a list, with the one value shown. Saved back only if the author changes it,
+      so the rest of the list isn't dropped by a save that never touched the field. */
+  const listSeeds = useRef<Map<string, string>>(new Map());
+  /** A single-select field's initial value: a stored list shows its first entry (not "a,b") and is noted in listSeeds. */
+  const singleSeed = (code: string, cv: unknown): string => {
+    if (!Array.isArray(cv)) return cv != null ? String(cv) : '';
+    const first = String(cv[0] ?? '');
+    listSeeds.current.set(code, first);
+    return first;
+  };
   // True while the pool searches run before a generating save, so a second click can't save twice.
   const [checking, setChecking] = useState(false);
   const [fwOptions, setFwOptions] = useState<Array<{ identifier: string; name: string }>>([]);
   const contentChannel = (content as Record<string, unknown> | null)?.channel as string | undefined;
+  const contentCategory = String((content as Record<string, unknown> | null)?.primaryCategory ?? '');
+  /* Skill tagging (not Dynamic Assess, whose skill picker means something else): the skill framework and its picked skill codes. */
+  const tagsSkills = !ed.isDynamicAssess;
+  const [skillFw, setSkillFw] = useState('');
+  const [skillFwOptions, setSkillFwOptions] = useState<Array<{ identifier: string; name: string }>>([]);
+  /** null until seeded from the content's skill field, which is known once its framework loads. */
+  const [skillCodes, setSkillCodes] = useState<string[] | null>(null);
+  const [skillDirty, setSkillDirty] = useState(false);
+  /** Skill frameworks switched away from this session; their skill fields are saved empty so the old skills don't linger.
+      Kept as ids, not fields: a framework's field is only known once it loads, and it may not have yet. */
+  const [staleSkillFws, setStaleSkillFws] = useState<string[]>([]);
+  const { skills: fwSkills, skillField } = useSkillFramework(service, tagsSkills ? skillFw : '');
 
   // Bumped on every open/close, so a save still awaiting its pool check after the drawer closed is dropped.
   const sessionRef = useRef(0);
   useEffect(() => {
     sessionRef.current += 1;
-    if (open) setSelectedFw(String(content?.framework || framework || ''));
+    if (open) {
+      setSelectedFw(String(content?.framework || framework || ''));
+      setStaleCategories({});
+      setSkillFw(String((content as Record<string, unknown> | null)?.[SKILL_FRAMEWORK_FIELD] ?? ''));
+      setSkillCodes(null);
+      setSkillDirty(false);
+      setStaleSkillFws([]);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, content?.identifier]);
 
   useEffect(() => {
-    if (!open || !ed.isDynamicAssess) return;
-    service.searchFrameworks(contentChannel ?? ed.context.channel).then(setFwOptions).catch(() => setFwOptions([]));
-  }, [open, ed.isDynamicAssess, service, contentChannel, ed.context.channel]);
+    if (!open) return;
+    const channel = contentChannel ?? ed.context.channel;
+    // Dynamic Assess keeps its system-default list. Other content gets the list a course's "Course Type" shows: the
+    // channel's frameworks narrowed to the types its category allows (orgFWType). Content categories rarely declare
+    // any, so Course's types stand in; without that the channel's competency frameworks would be offered too.
+    const allowedTypes = async (): Promise<string[]> => {
+      const own = contentCategory ? await service.readOrgFrameworkTypes(contentCategory, 'Content', channel).catch(() => []) : [];
+      return own.length ? own : service.readOrgFrameworkTypes('Course', 'Collection', channel).catch(() => []);
+    };
+    const loadTaxonomy = async () => {
+      const [list, types] = await Promise.all([service.readChannelFrameworks(channel).catch(() => []), allowedTypes()]);
+      const missing = missingFrameworkTypes(list, types);
+      const typed = missing.length ? await service.searchFrameworks(channel, missing).catch(() => []) : [];
+      const opts = taxonomyFrameworkOptions(list, types, typed);
+      return opts.length ? opts : service.searchFrameworks(channel);
+    };
+    const load = ed.isDynamicAssess ? service.searchFrameworks(channel) : loadTaxonomy();
+    load.then(setFwOptions).catch(() => setFwOptions([]));
+  }, [open, ed.isDynamicAssess, service, contentChannel, ed.context.channel, contentCategory]);
+
+  useEffect(() => {
+    if (!open || !tagsSkills) return;
+    service.searchCompetencyFrameworks(contentChannel ?? ed.context.channel).then(setSkillFwOptions).catch(() => setSkillFwOptions([]));
+  }, [open, tagsSkills, service, contentChannel, ed.context.channel]);
+
+  /* Seeds the picked skills from the content once its skill framework (and so its skill field) has loaded. */
+  useEffect(() => {
+    if (!open || skillCodes !== null || !skillField) return;
+    setSkillCodes(asCodes((content as Record<string, unknown> | null)?.[skillField]));
+  }, [open, skillCodes, skillField, content]);
+
+  /** A new skill framework has different skills, so the old picks are cleared, here and on save. */
+  const onSkillFrameworkChange = (fw: string) => {
+    if (fw === skillFw) return;
+    if (skillFw) setStaleSkillFws((s) => (s.includes(skillFw) ? s : [...s, skillFw]));
+    setSkillFw(fw);
+    setSkillCodes([]);
+    setSkillDirty(true);
+  };
 
   /* Framework categories for taxonomy cascade. */
   useEffect(() => {
-    // Dynamic Assess follows the picker alone, so choosing its placeholder leaves Skill without options.
-    const fw = ed.isDynamicAssess ? selectedFw : (content?.framework || framework);
-    if (!open || !fw || loadedFw.current === fw) return;
-    loadedFw.current = fw;
+    // Follows the picker alone, so choosing Dynamic Assess's placeholder leaves Skill without options.
+    if (!open || !selectedFw || loadedFw.current === selectedFw) return;
+    loadedFw.current = selectedFw;
     // Only the latest requested framework may apply, since a slower earlier read can resolve after it.
-    service.readFramework(fw)
-      .then((c) => { if (loadedFw.current === fw) setCategories(c); })
-      .catch(() => { if (loadedFw.current === fw) setCategories([]); });
-  }, [open, content, framework, service, selectedFw, ed.isDynamicAssess]);
+    service.readFramework(selectedFw)
+      .then((c) => {
+        if (loadedFw.current !== selectedFw) return;
+        for (const cat of c) seenCategoryCodes.current.add(cat.code);
+        setCategories(c);
+      })
+      .catch(() => { if (loadedFw.current === selectedFw) setCategories([]); });
+  }, [open, service, selectedFw]);
 
   /* Form/read field definitions — save form for Edit Details, review form for
-   * Submit-for-review. Keyed on subtype+action so switching mode refetches even
-   * while the drawer stays open. */
+   * Submit-for-review. Keyed on subtype+action (+ the picked framework, which the
+   * form is read for) so switching mode or framework refetches while the drawer stays open. */
+  // Dynamic Assess reads the form of the content's saved framework: its picker only drives the skill options.
+  const formFw = ed.isDynamicAssess ? (content?.framework ?? framework) : (selectedFw || content?.framework || framework);
   useEffect(() => {
     const subtype = content?.primaryCategory ?? content?.contentType ?? '';
     const action: 'save' | 'review' = reviewSubmitMode ? 'review' : 'save';
-    const key = `${subtype}:${action}`;
+    const key = `${subtype}:${action}:${formFw ?? ''}`;
     if (!open || !subtype || loadedFormKey.current === key) return;
     loadedFormKey.current = key;
     service
       .readFormFields(subtype, action, {
-        framework: content?.framework ?? framework,
+        framework: formFw,
         rootOrgId: ed.rootOrgId ?? ed.context.channel,
       })
       .then((f) => setFormFields(f.length ? f : FALLBACK_FIELDS))
       .catch(() => setFormFields(FALLBACK_FIELDS));
-  }, [open, content, reviewSubmitMode, service, framework, ed.rootOrgId, ed.context.channel]);
+  }, [open, content, reviewSubmitMode, service, formFw, ed.rootOrgId, ed.context.channel]);
 
-  /* Visible, render-ordered fields. */
+  /* Visible, render-ordered fields, fitted to the picked framework's categories (Dynamic Assess keeps its own form as is). */
   const fields = useMemo(() => {
-    const src = formFields.length ? formFields : FALLBACK_FIELDS;
-    return src.filter((f) => f.visible !== false);
-  }, [formFields]);
+    const src = (formFields.length ? formFields : FALLBACK_FIELDS).filter((f) => f.visible !== false);
+    return ed.isDynamicAssess ? src : adaptFieldsToFramework(src, categories, seenCategoryCodes.current);
+  }, [formFields, categories, ed.isDynamicAssess]);
 
   /* Taxonomy category codes come from the framework, not a hardcoded list. */
   const taxoCodes = useMemo(() => new Set(categories.map((c) => c.code)), [categories]);
@@ -319,11 +357,12 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
   /* Seed values from content once the field set is known — string fields into
      `values`, multiselect fields into `multiVals`, driven by the form definition. */
   useEffect(() => {
-    if (!open) { seededRef.current = null; return; } // reset so the next open re-seeds
+    if (!open) { seededRef.current = null; seededCodes.current = new Set(); listSeeds.current = new Map(); return; } // reset so the next open re-seeds
     if (!content) return;
     // Seed once per open-session; a later async form-fields load must not clobber user typing.
     if (seededRef.current === content.identifier) return;
     seededRef.current = content.identifier;
+    seededCodes.current = new Set(fields.map((f) => f.code));
     const vals: Record<string, string> = {
       name: content.name ?? '',
       description: content.description ?? '',
@@ -336,15 +375,33 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
       // The Dynamic skill picker shows the selection read from the framework's skill field, not a field named "skill".
       const cv = ed.isDynamicAssess && isSkillField(f) ? content.dynamicSkills : (content as Record<string, unknown>)[f.code];
       if (isMultiField(f, ed.isDynamicAssess)) {
-        multi[f.code] = Array.isArray(cv) ? cv.map(String) : cv != null && cv !== '' ? [String(cv)] : [];
+        multi[f.code] = toMultiValue(cv);
       } else {
-        vals[f.code] = cv != null ? String(cv) : '';
+        vals[f.code] = singleSeed(f.code, cv);
       }
     }
     setValues(vals);
     setMultiVals(multi);
     setAppIcon(content.appIcon);
   }, [open, content, fields]);
+
+  /* Seeds the category fields a framework adds after the first seed (its categories load later, or the author
+     switched framework) from the content, once each; values already in play are left alone. */
+  useEffect(() => {
+    if (!open || !content || seededRef.current !== content.identifier || ed.isDynamicAssess) return;
+    const fresh = fields.filter((f) => taxoCodes.has(f.code) && !seededCodes.current.has(f.code));
+    if (!fresh.length) return;
+    const vals: Record<string, string> = {};
+    const multi: Record<string, string[]> = {};
+    for (const f of fresh) {
+      seededCodes.current.add(f.code);
+      const cv = (content as Record<string, unknown>)[f.code];
+      if (isMultiField(f)) multi[f.code] = toMultiValue(cv);
+      else vals[f.code] = singleSeed(f.code, cv);
+    }
+    setValues((s) => ({ ...vals, ...s }));
+    setMultiVals((s) => ({ ...multi, ...s }));
+  }, [open, content, fields, taxoCodes, ed.isDynamicAssess]);
 
   /* Seeds difficultyTarget and skill once they appear (form-only fields, absent from FALLBACK_FIELDS); safe since neither is rendered before then. */
   useEffect(() => {
@@ -392,7 +449,16 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
 
   /** A new framework means different category terms, so clear skill and every category value picked under the old one. */
   const onFrameworkChange = (fw: string) => {
+    if (fw === selectedFw) return;
     const codes = [...categories.map((c) => c.code), 'skill'];
+    if (!ed.isDynamicAssess) {
+      // The old framework's terms are written empty on save (unless the new one shares the category), so they don't linger.
+      const multiOf = new Map(fields.map((f) => [f.code, isMultiField(f)]));
+      setStaleCategories((s) => ({
+        ...s,
+        ...Object.fromEntries(categories.map((c) => [c.code, multiOf.get(c.code) ?? true])),
+      }));
+    }
     setSelectedFw(fw);
     setCategories([]);
     loadedFw.current = null; // otherwise re-picking the original framework (or the placeholder) never reloads its categories
@@ -447,10 +513,23 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
       }
       const raw = values[f.code];
       if (raw == null) continue;
+      if (listSeeds.current.get(f.code) === raw) continue; // a stored list, untouched: leave it as it is
       out[f.code] = raw || undefined;
     }
     if (appIcon) out.appIcon = appIcon;
     if (ed.isDynamicAssess && selectedFw) out.framework = selectedFw;
+    else if (selectedFw && selectedFw !== content?.framework) {
+      out.framework = selectedFw;
+      // Categories of a framework switched away from, that the picked one doesn't have: list fields as [], single ones removed.
+      for (const [code, multi] of Object.entries(staleCategories)) {
+        if (!taxoCodes.has(code) && !(code in out)) out[code] = multi ? [] : null;
+      }
+    }
+    // Skill tags are only written once the creator touches them, so other edits never rewrite them.
+    if (tagsSkills && skillDirty && skillFw) {
+      out[SKILL_FRAMEWORK_FIELD] = skillFw;
+      if (skillField) out[skillField] = skillCodes ?? [];
+    }
     out.name = (values.name ?? '').trim();
     return out;
   };
@@ -498,6 +577,11 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
       if (miss.length) { setReviewErrors(miss); return; }
     }
     const out = buildOut();
+    if (tagsSkills && skillDirty && skillFw) {
+      // Clear the skills of every framework switched away from, reading any whose field isn't known yet.
+      const stale = await skillFieldsOf(service, staleSkillFws.filter((id) => id !== skillFw));
+      for (const f of stale) if (f !== skillField) out[f] = [];
+    }
     const generates = needsGeneration(withSelection(out), content?.framework ?? '');
     // Submitting can't also generate, so changed settings must be saved (and generated) first.
     if (reviewSubmitMode && generates) {
@@ -523,6 +607,32 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
   };
 
   const onClose = () => { setReviewErrors([]); setReviewSubmitMode(false); setDrawer(null); };
+
+  /** The taxonomy framework picker; the current framework stays selectable even if it isn't in the fetched list. */
+  const renderFrameworkPicker = (disabled = false) => {
+    const fwList = selectedFw && !fwOptions.some((o) => o.identifier === selectedFw)
+      ? [{ identifier: selectedFw, name: selectedFw }, ...fwOptions]
+      : fwOptions;
+    return (
+      <div className="ce-field-full">
+        <label className="ce-label-sm" htmlFor="ce-framework-picker">{t(lang, ed.isDynamicAssess ? 'DYNAMIC_ASSESS_FRAMEWORK' : 'CONTENT_FRAMEWORK')}</label>
+        <div className="ce-select-wrap" style={{ maxWidth: 'none' }}>
+          <select
+            id="ce-framework-picker"
+            className="ce-select ce-select-sm"
+            value={selectedFw}
+            disabled={disabled}
+            onChange={(e) => onFrameworkChange(e.target.value)}
+          >
+            {/* Only Dynamic Assess may go back to no framework; other content always has one. */}
+            <option value="" disabled={!ed.isDynamicAssess && !!selectedFw}>{t(lang, ed.isDynamicAssess ? 'DYNAMIC_ASSESS_SELECT_FRAMEWORK' : 'SELECT_CONTENT_FRAMEWORK')}</option>
+            {fwList.map((o) => <option key={o.identifier} value={o.identifier}>{o.name}</option>)}
+          </select>
+          <span className="ce-select-chevron"><ChevronDown size={12} /></span>
+        </div>
+      </div>
+    );
+  };
 
   /* Renders a single form field by its inputType. */
   const renderField = (f: FormField) => {
@@ -557,31 +667,11 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
     }
 
     if (ed.isDynamicAssess && isSkillField(f)) {
-      // Current framework stays selectable even if it isn't in the system-default search results.
-      const fwList = selectedFw && !fwOptions.some((o) => o.identifier === selectedFw)
-        ? [{ identifier: selectedFw, name: selectedFw }, ...fwOptions]
-        : fwOptions;
       return (
         <React.Fragment key={code}>
-          {ed.isDynamicAssess && (
-            <div className="ce-field-full">
-              <label className="ce-label-sm" htmlFor="ce-framework-picker">{t(lang, 'DYNAMIC_ASSESS_FRAMEWORK')}</label>
-              <div className="ce-select-wrap" style={{ maxWidth: 'none' }}>
-                <select
-                  id="ce-framework-picker"
-                  className="ce-select ce-select-sm"
-                  value={selectedFw}
-                  disabled={disabled}
-                  onChange={(e) => onFrameworkChange(e.target.value)}
-                >
-                  <option value="">{t(lang, 'DYNAMIC_ASSESS_SELECT_FRAMEWORK')}</option>
-                  {fwList.map((o) => <option key={o.identifier} value={o.identifier}>{o.name}</option>)}
-                </select>
-                <span className="ce-select-chevron"><ChevronDown size={12} /></span>
-              </div>
-            </div>
-          )}
+          {renderFrameworkPicker(disabled)}
           <MultiSelect
+            lang={lang}
             label={skillCategoryLabel ?? label}
             placeholder={skillCategoryCode ? (placeholder || `Select ${skillCategoryLabel ?? label}`) : t(lang, 'DYNAMIC_ASSESS_SELECT_FRAMEWORK_FIRST')}
             required={required}
@@ -600,6 +690,7 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
       if (isMultiField(f, ed.isDynamicAssess)) {
         return (
           <MultiSelect
+            lang={lang}
             key={code}
             label={label}
             placeholder={placeholder || `Select ${label}`}
@@ -731,10 +822,26 @@ const MetadataDrawer: React.FC<{ ed: EditorController }> = ({ ed }) => {
         </div>
       </div>
 
+      {!ed.isDynamicAssess && renderFrameworkPicker(pickersLocked)}
+
       {taxoFields.length > 0 && (
         <div className="ce-taxo-grid">
           {taxoFields.map(renderField)}
         </div>
+      )}
+
+      {tagsSkills && (
+        <SkillTagFields
+          lang={lang}
+          frameworks={skillFwOptions}
+          frameworkId={skillFw}
+          skills={fwSkills}
+          skillField={skillField}
+          values={skillCodes ?? []}
+          onFrameworkChange={onSkillFrameworkChange}
+          onSkillsChange={(codes) => { setSkillCodes(codes); setSkillDirty(true); }}
+          disabled={pickersLocked}
+        />
       )}
     </Drawer>
   );

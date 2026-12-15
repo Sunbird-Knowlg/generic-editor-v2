@@ -400,3 +400,121 @@ describe('ContentEditorService.listEnrichmentObjects', () => {
     expect(new ContentEditorService({}, { enrichmentList: 'x/list' } as never).getEndpoints().enrichmentList).toBe('x/list');
   });
 });
+
+describe('ContentEditorService skill frameworks', () => {
+  const withFetch = async (reply: unknown, run: (svc: ContentEditorService) => Promise<void>) => {
+    const savedFetch = globalThis.fetch;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ responseCode: 'OK', result: reply }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      await run(new ContentEditorService());
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+    return calls;
+  };
+
+  it('lists the Live CompetencyFramework objects of the channel', async () => {
+    let list: Array<{ identifier: string; name: string }> = [];
+    const calls = await withFetch({ CompetencyFramework: [{ identifier: 'fw_agro', name: 'Agro' }, { name: 'no id' }] }, async (svc) => {
+      list = await svc.searchCompetencyFrameworks('ch1');
+    });
+    expect(list).toEqual([{ identifier: 'fw_agro', name: 'Agro' }]);
+    expect(calls[0]?.url).toBe('/action/composite/v3/search');
+    const body = JSON.parse(String(calls[0]?.init?.body));
+    // Filtered by channel, as the course editor does; the header alone doesn't narrow the search.
+    expect(body.request.filters).toEqual({ objectType: ['CompetencyFramework'], status: ['Live'], channel: ['ch1'] });
+    expect((calls[0]?.init?.headers as Record<string, string>)['X-Channel-Id']).toBe('ch1');
+  });
+
+  it('leaves the channel filter off when no channel is known (negative)', async () => {
+    const calls = await withFetch({ CompetencyFramework: [] }, async (svc) => {
+      await svc.searchCompetencyFrameworks();
+    });
+    const body = JSON.parse(String(calls[0]?.init?.body));
+    expect(body.request.filters).toEqual({ objectType: ['CompetencyFramework'], status: ['Live'] });
+  });
+
+  it('reads a skill framework through the gateway, not /action', async () => {
+    let cats: unknown[] = [];
+    const calls = await withFetch({ framework: { categories: [{ code: 'cuisine' }] } }, async (svc) => {
+      cats = await svc.readCompetencyFramework('fw_agro');
+    });
+    expect(calls[0]?.url).toBe('/portal/competency-framework/v3/read/fw_agro');
+    expect(cats).toEqual([{ code: 'cuisine' }]);
+  });
+
+  it('returns no categories for a framework without any (negative)', async () => {
+    let cats: unknown[] = ['x'];
+    await withFetch({ framework: {} }, async (svc) => { cats = await svc.readCompetencyFramework('fw_empty'); });
+    expect(cats).toEqual([]);
+  });
+});
+
+describe('ContentEditorService taxonomy frameworks', () => {
+  const withFetch = async (reply: unknown, run: (svc: ContentEditorService) => Promise<void>) => {
+    const savedFetch = globalThis.fetch;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ responseCode: 'OK', result: reply }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      await run(new ContentEditorService());
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+    return calls;
+  };
+  const bodyOf = (calls: Array<{ init?: RequestInit }>) => JSON.parse(String(calls[0]?.init?.body));
+
+  it("reads the channel's frameworks, with their type, through the gateway", async () => {
+    let list: unknown[] = [];
+    const calls = await withFetch(
+      { channel: { frameworks: [{ identifier: 'NCF', name: 'CBSE', type: 'K-12' }, { identifier: 'USF', name: 'USF' }, { name: 'no id' }] } },
+      async (svc) => { list = await svc.readChannelFrameworks('ch1'); },
+    );
+    expect(calls[0]?.url).toBe('/portal/channel/v1/read/ch1');
+    expect(list).toEqual([{ identifier: 'NCF', name: 'CBSE', type: 'K-12' }, { identifier: 'USF', name: 'USF' }]);
+  });
+
+  it("reads a category's allowed framework types from its definition", async () => {
+    let types: string[] = [];
+    const calls = await withFetch(
+      { objectCategoryDefinition: { objectMetadata: { config: { frameworkMetadata: { orgFWType: ['K-12', 'TPD'] } } } } },
+      async (svc) => { types = await svc.readOrgFrameworkTypes('Course', 'Collection', 'ch1'); },
+    );
+    expect(calls[0]?.url).toBe('/action/object/category/definition/v1/read?fields=objectMetadata');
+    expect(bodyOf(calls).request.objectCategoryDefinition).toEqual({ objectType: 'Collection', name: 'Course', channel: 'ch1' });
+    expect(types).toEqual(['K-12', 'TPD']);
+  });
+
+  it('finds no allowed types when the category declares none (negative)', async () => {
+    let types: string[] = ['x'];
+    await withFetch({ objectCategoryDefinition: { objectMetadata: {} } }, async (svc) => {
+      types = await svc.readOrgFrameworkTypes('Explanation Content', 'Content');
+    });
+    expect(types).toEqual([]);
+  });
+
+  it('searches system-default frameworks of the given types, asking for their type', async () => {
+    let list: unknown[] = [];
+    const calls = await withFetch({ Framework: [{ identifier: 'TPD', name: 'TPD', type: 'TPD' }] }, async (svc) => {
+      list = await svc.searchFrameworks('ch1', ['TPD']);
+    });
+    const body = bodyOf(calls);
+    expect(body.request.filters).toEqual({ objectType: 'Framework', status: ['Live'], systemDefault: 'Yes', type: ['TPD'] });
+    expect(body.request.fields).toEqual(['identifier', 'name', 'type']);
+    expect(list).toEqual([{ identifier: 'TPD', name: 'TPD', type: 'TPD' }]);
+  });
+
+  it('searches without a type filter when no types are given, and not at all for an empty list (negative)', async () => {
+    const calls = await withFetch({ Framework: [] }, async (svc) => { await svc.searchFrameworks('ch1'); });
+    expect(bodyOf(calls).request).toEqual({ filters: { objectType: 'Framework', status: ['Live'], systemDefault: 'Yes' } });
+    const none = await withFetch({ Framework: [] }, async (svc) => { expect(await svc.searchFrameworks('ch1', [])).toEqual([]); });
+    expect(none).toHaveLength(0);
+  });
+});
